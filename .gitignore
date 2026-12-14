@@ -31,6 +31,7 @@ __pycache__/
 runs/
 datasets/
 *.cache
+*.pt
 public/ort/
 
 .env
