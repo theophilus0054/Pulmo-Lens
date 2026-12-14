@@ -37,9 +37,27 @@ export interface Detection {
   confidence: number;
   bbox_xyxy: [number, number, number, number];
   bbox_norm: [number, number, number, number];
+  centroid_norm: [number, number];
+  anatomical_zone: string;
   area_ratio_pct: number;
+  mask_fill_ratio_pct: number;
+  mask_mean_intensity: number;
+  background_mean_intensity: number;
+  intensity_delta: number;
   mask_data_url: string | null;
   selected_mask_data_url: string | null;
+}
+
+export interface PipelineTelemetry {
+  letterbox_size: number;
+  scale: number;
+  pad_x: number;
+  pad_y: number;
+  total_anchors: number;
+  candidates_before_nms: number;
+  suppressed_by_nms: number;
+  max_raw_score: number;
+  mask_prototypes: number;
 }
 
 export interface PredictionSummary {
@@ -59,6 +77,7 @@ export interface PredictionResponse {
     iou: number;
     imgsz: number;
   };
+  pipeline: PipelineTelemetry;
   summary: PredictionSummary;
   detections: Detection[];
 }

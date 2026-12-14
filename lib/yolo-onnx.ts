@@ -14,6 +14,7 @@ interface Candidate {
 
 interface LetterboxResult {
   tensor: Float32Array;
+  luminance: Float32Array;
   scale: number;
   padX: number;
   padY: number;
@@ -145,6 +146,18 @@ function sigmoid(x: number): number {
   return 1 / (1 + Math.exp(-x));
 }
 
+function classifyAnatomicalZone(cxNorm: number, cyNorm: number): string {
+  const side =
+    cxNorm < 0.44
+      ? "Right lung field"
+      : cxNorm > 0.56
+        ? "Left lung field"
+        : "Central / mediastinal region";
+  const level =
+    cyNorm < 0.36 ? "upper zone" : cyNorm < 0.66 ? "mid zone" : "lower zone";
+  return `${side} (${level})`;
+}
+
 function preprocessImage(img: HTMLImageElement, imgSize: number): LetterboxResult {
   const origW = img.naturalWidth;
   const origH = img.naturalHeight;
@@ -169,15 +182,41 @@ function preprocessImage(img: HTMLImageElement, imgSize: number): LetterboxResul
   const pixels = ctx.getImageData(0, 0, imgSize, imgSize).data;
   const planeSize = imgSize * imgSize;
   const tensor = new Float32Array(3 * planeSize);
+  const luminance = new Float32Array(planeSize);
 
   for (let i = 0; i < planeSize; i++) {
     const p = i * 4;
-    tensor[i] = pixels[p] / 255;
-    tensor[planeSize + i] = pixels[p + 1] / 255;
-    tensor[2 * planeSize + i] = pixels[p + 2] / 255;
+    const r = pixels[p];
+    const g = pixels[p + 1];
+    const b = pixels[p + 2];
+    tensor[i] = r / 255;
+    tensor[planeSize + i] = g / 255;
+    tensor[2 * planeSize + i] = b / 255;
+    luminance[i] = 0.299 * r + 0.587 * g + 0.114 * b;
   }
 
-  return { tensor, scale, padX, padY, newW, newH };
+  return { tensor, luminance, scale, padX, padY, newW, newH };
+}
+
+function downsampleLuminance(
+  luminance: Float32Array,
+  imgSize: number,
+  mw: number,
+  mh: number
+): Float32Array {
+  const out = new Float32Array(mw * mh);
+  const scaleX = imgSize / mw;
+  const scaleY = imgSize / mh;
+
+  for (let y = 0; y < mh; y++) {
+    const sy = Math.min(imgSize - 1, Math.floor((y + 0.5) * scaleY));
+    for (let x = 0; x < mw; x++) {
+      const sx = Math.min(imgSize - 1, Math.floor((x + 0.5) * scaleX));
+      out[y * mw + x] = luminance[sy * imgSize + sx];
+    }
+  }
+
+  return out;
 }
 
 function computeIoU(
@@ -295,7 +334,10 @@ export async function runOnnxPrediction(params: {
   const origH = img.naturalHeight;
 
   const started = performance.now();
-  const { tensor, scale, padX, padY, newW, newH } = preprocessImage(img, imgSize);
+  const { tensor, luminance, scale, padX, padY, newW, newH } = preprocessImage(
+    img,
+    imgSize
+  );
   const inputName = activeSession.inputNames[0];
   const inputTensor = new ort.Tensor("float32", tensor, [1, 3, imgSize, imgSize]);
   const outputs = await activeSession.run({ [inputName]: inputTensor });
@@ -327,6 +369,7 @@ export async function runOnnxPrediction(params: {
       : detData[channel * numAnchors + anchor];
 
   const candidates: Candidate[] = [];
+  let maxRawScore = 0;
 
   for (let i = 0; i < numAnchors; i++) {
     let bestClass = 0;
@@ -338,6 +381,10 @@ export async function runOnnxPrediction(params: {
         bestScore = score;
         bestClass = c;
       }
+    }
+
+    if (bestScore > maxRawScore) {
+      maxRawScore = bestScore;
     }
 
     if (bestScore < params.conf) continue;
@@ -374,6 +421,7 @@ export async function runOnnxPrediction(params: {
   }
 
   const kept = nonMaxSuppression(candidates, params.iou);
+  const suppressedByNms = Math.max(0, candidates.length - kept.length);
 
   const cropX = Math.floor((padX / imgSize) * mw);
   const cropY = Math.floor((padY / imgSize) * mh);
@@ -381,6 +429,19 @@ export async function runOnnxPrediction(params: {
   const cropH = Math.max(1, Math.round((newH / imgSize) * mh));
   const totalValidPixels = cropW * cropH;
   const unionMask = protoData && mh > 0 && mw > 0 ? new Uint8Array(mh * mw) : null;
+  const lumSmall =
+    mh > 0 && mw > 0 ? downsampleLuminance(luminance, imgSize, mw, mh) : null;
+
+  let validLumSum = 0;
+  if (lumSmall) {
+    for (let y = cropY; y < cropY + cropH; y++) {
+      if (y < 0 || y >= mh) continue;
+      for (let x = cropX; x < cropX + cropW; x++) {
+        if (x < 0 || x >= mw) continue;
+        validLumSum += lumSmall[y * mw + x];
+      }
+    }
+  }
 
   const detections: Detection[] = kept.map((cand, index) => {
     const [ox1, oy1, ox2, oy2] = cand.boxOrig;
@@ -390,10 +451,15 @@ export async function runOnnxPrediction(params: {
       Number((ox2 / origW).toFixed(4)),
       Number((oy2 / origH).toFixed(4)),
     ];
+    const cxNorm = Number(((bboxNorm[0] + bboxNorm[2]) / 2).toFixed(4));
+    const cyNorm = Number(((bboxNorm[1] + bboxNorm[3]) / 2).toFixed(4));
 
     let areaRatioPct = Number(
       ((bboxNorm[2] - bboxNorm[0]) * (bboxNorm[3] - bboxNorm[1]) * 100).toFixed(2)
     );
+    let maskFillRatioPct = 100;
+    let maskMeanIntensity = 0;
+    let backgroundMeanIntensity = 0;
     let maskDataUrl: string | null = null;
     let selectedMaskDataUrl: string | null = null;
 
@@ -406,7 +472,10 @@ export async function runOnnxPrediction(params: {
 
       const binaryMask = new Uint8Array(mh * mw);
       const protoPlane = mh * mw;
+      const boxAreaPixels = Math.max(1, (bx2 - bx1) * (by2 - by1));
+      let activeBoxPixels = 0;
       let activeValidPixels = 0;
+      let maskLumSum = 0;
 
       for (let y = by1; y < by2; y++) {
         for (let x = bx1; x < bx2; x++) {
@@ -417,6 +486,7 @@ export async function runOnnxPrediction(params: {
           }
           if (sigmoid(sum) > 0.5) {
             binaryMask[offset] = 1;
+            activeBoxPixels++;
             if (unionMask) unionMask[offset] = 1;
             if (
               x >= cropX &&
@@ -425,12 +495,27 @@ export async function runOnnxPrediction(params: {
               y < cropY + cropH
             ) {
               activeValidPixels++;
+              if (lumSmall) {
+                maskLumSum += lumSmall[offset];
+              }
             }
           }
         }
       }
 
       areaRatioPct = Number(((activeValidPixels / totalValidPixels) * 100).toFixed(2));
+      maskFillRatioPct = Number(
+        Math.min(100, (activeBoxPixels / boxAreaPixels) * 100).toFixed(1)
+      );
+
+      if (lumSmall && activeValidPixels > 0) {
+        maskMeanIntensity = Number((maskLumSum / activeValidPixels).toFixed(1));
+        const bgPixels = Math.max(1, totalValidPixels - activeValidPixels);
+        backgroundMeanIntensity = Number(
+          ((validLumSum - maskLumSum) / bgPixels).toFixed(1)
+        );
+      }
+
       maskDataUrl = renderMaskPng(
         binaryMask,
         mh,
@@ -465,7 +550,13 @@ export async function runOnnxPrediction(params: {
         Number(oy2.toFixed(1)),
       ],
       bbox_norm: bboxNorm,
+      centroid_norm: [cxNorm, cyNorm],
+      anatomical_zone: classifyAnatomicalZone(cxNorm, cyNorm),
       area_ratio_pct: areaRatioPct,
+      mask_fill_ratio_pct: maskFillRatioPct,
+      mask_mean_intensity: maskMeanIntensity,
+      background_mean_intensity: backgroundMeanIntensity,
+      intensity_delta: Number((maskMeanIntensity - backgroundMeanIntensity).toFixed(1)),
       mask_data_url: maskDataUrl,
       selected_mask_data_url: selectedMaskDataUrl,
     };
@@ -499,6 +590,17 @@ export async function runOnnxPrediction(params: {
     image_height: origH,
     inference_ms: elapsedMs,
     parameters: { conf: params.conf, iou: params.iou, imgsz: imgSize },
+    pipeline: {
+      letterbox_size: imgSize,
+      scale: Number(scale.toFixed(4)),
+      pad_x: padX,
+      pad_y: padY,
+      total_anchors: numAnchors,
+      candidates_before_nms: candidates.length,
+      suppressed_by_nms: suppressedByNms,
+      max_raw_score: Number(maxRawScore.toFixed(4)),
+      mask_prototypes: numMasks,
+    },
     summary: {
       detection_count: detections.length,
       total_coverage_pct: Math.min(100, totalCoveragePct),

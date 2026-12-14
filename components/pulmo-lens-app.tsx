@@ -27,6 +27,7 @@ import {
   runOnnxPrediction,
 } from "@/lib/yolo-onnx";
 import type { ModelStatus, PredictionResponse } from "@/lib/types";
+import { AnalysisCard } from "@/components/analysis-card";
 import { MetricsView } from "@/components/metrics-view";
 import {
   exportAnnotatedPng,
@@ -237,7 +238,13 @@ export function PulmoLensApp() {
         confidence: d.confidence,
         bbox_xyxy: d.bbox_xyxy,
         bbox_norm: d.bbox_norm,
+        centroid_norm: d.centroid_norm,
+        anatomical_zone: d.anatomical_zone,
         area_ratio_pct: d.area_ratio_pct,
+        mask_fill_ratio_pct: d.mask_fill_ratio_pct,
+        mask_mean_intensity: d.mask_mean_intensity,
+        background_mean_intensity: d.background_mean_intensity,
+        intensity_delta: d.intensity_delta,
       })),
     };
     const blob = new Blob([JSON.stringify(cleanReport, null, 2)], {
@@ -362,7 +369,8 @@ export function PulmoLensApp() {
             )}
 
             <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_360px]">
-              <Card>
+              <div className="min-w-0 space-y-6">
+                <Card>
                 <CardHeader className="border-b">
                   <CardTitle className="truncate">
                     {image ? image.file.name : "Chest Radiograph"}
@@ -581,7 +589,20 @@ export function PulmoLensApp() {
                 </CardFooter>
               </Card>
 
-              <div className="space-y-4">
+              <AnalysisCard
+                prediction={prediction}
+                selectedId={selectedId}
+                onSelectId={setSelectedId}
+                showMasks={showMasks}
+                showBoxes={showBoxes}
+                showLabels={showLabels}
+                maskOpacity={maskOpacity}
+                conf={conf}
+                iou={iou}
+              />
+              </div>
+
+              <div className="min-w-0 space-y-4">
                 <Card size="sm">
                   <CardHeader>
                     <CardTitle>Inference Parameters</CardTitle>
